@@ -70,6 +70,28 @@ void fb_clear(FrameBufferDef *fb_def, uint16_t colour) {
     }
 }
 
+#define CASE_WHOLE_WORD 0
+#define CASE_ONE_WORD 1
+#define CASE_ALL 2
+
+
+typedef struct {
+    uint32_t c0; // Constant term (D=0, S=0)
+    uint32_t c1; // D term
+    uint32_t c2; // S term
+    uint32_t c3; // D & S term
+} BlitOp;
+
+static const BlitOp OP_TABLE[] = {
+    //                      c0          c1          c2          c3
+    [BLIT_OP_NORMAL]  = { 0x00000000, 0x00000000, 0xFFFFFFFF, 0x00000000 }, // S
+    [BLIT_OP_OR]      = { 0x00000000, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF }, // D ^ S ^ (D & S) = D | S
+    [BLIT_OP_AND]     = { 0x00000000, 0x00000000, 0x00000000, 0xFFFFFFFF }, // D & S
+    [BLIT_OP_EOR]     = { 0x00000000, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000 }, // D ^ S
+    [BLIT_OP_NOT_OR]  = { 0xFFFFFFFF, 0x00000000, 0xFFFFFFFF, 0xFFFFFFFF }, // ~0 ^ S ^ (D & S)
+    [BLIT_OP_NOT_AND] = { 0x00000000, 0xFFFFFFFF, 0x00000000, 0xFFFFFFFF }, // D ^ (D & S)
+    [BLIT_OP_NOT_EOR] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000 }, // ~0 ^ D ^ S
+};  // d = m.c0 ^ (d & m.c1) ^ (s & m.c2) ^ (d & s & m.c3)
 
 void fb_blit(
     uint16_t dx, uint16_t dy,
@@ -78,7 +100,8 @@ void fb_blit(
     uint16_t sx, uint16_t sy,
     uint16_t sw, uint16_t sh,
     uint16_t s_words_per_line,
-    const uint32_t *s_fb) {
+    const uint32_t *s_fb,
+    uint16_t operation) {
 
     uint16_t s_ptr = sy * s_words_per_line + sx / FB_WORD_SIZE;
     uint16_t s_bit = sx % FB_WORD_SIZE;
@@ -125,80 +148,107 @@ void fb_blit(
     uint32_t fb_bp_ptr = fb_ptr;
     uint32_t s_bp_ptr = s_ptr;
 
-
     fb_ptr = fb_bp_ptr;
     s_ptr = s_bp_ptr;
+
+    int op_case;
+    if (fb_bit == 0 && s_bit == 0 && sw == FB_WORD_SIZE) {  // One word only
+        op_case = CASE_WHOLE_WORD;
+    } else if (fb_bit + sw < FB_WORD_SIZE) {
+        op_case = CASE_ONE_WORD;
+    } else {
+        op_case = CASE_ALL;
+    }
+
+    uint32_t d;
+
     for (uint16_t i = 0; i < sh; i++) {
         uint16_t remaining_bits = sw;
         uint32_t fb_start_ptr = fb_ptr;
         uint32_t s_start_ptr = s_ptr;
 
-        if (fb_bit == 0 && s_bit == 0 && sw == FB_WORD_SIZE) {  // One word only
-            d_fb[fb_ptr] = s_fb[s_ptr];
-        } else if (fb_bit + sw < FB_WORD_SIZE) {  // s_fb fits to one word in d_fb
-            if (shift_right) {
-                blit_byte = s_fb[s_ptr] >> adjust_right;
-                s_ptr++;
-                sprite_byte = s_fb[s_ptr];
-                blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+        const BlitOp m = OP_TABLE[operation];
+        switch (op_case) {
+            case CASE_WHOLE_WORD:
+                // d_fb[fb_ptr] = s_fb[s_ptr];
+                d_fb[fb_ptr] = m.c0 ^ (d_fb[fb_ptr] & m.c1) ^ (s_fb[s_ptr] & m.c2) ^ (d_fb[fb_ptr] & s_fb[s_ptr] & m.c3);
+                break;
+            case CASE_ONE_WORD:
+                if (shift_right) {
+                    blit_byte = s_fb[s_ptr] >> adjust_right;
+                    s_ptr++;
+                    sprite_byte = s_fb[s_ptr];
+                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
 
-                blit_byte = blit_byte | (blit_byte_next & blit_mask);
-            } else {
-                blit_byte = s_fb[s_ptr] << adjust_left;
-            }
+                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                } else {
+                    blit_byte = s_fb[s_ptr] << adjust_left;
+                }
 
-            d_fb[fb_ptr] = (d_fb[fb_ptr] & (first_fb_mask | last_fb_mask)) | (blit_byte & (first_fb_mask_not & last_fb_mask_not));
-        } else {
-            if (shift_right) {
-                blit_byte = s_fb[s_ptr] >> adjust_right;
-                s_ptr++;
-                sprite_byte = s_fb[s_ptr];
-                s_ptr++;
+                // d_fb[fb_ptr] = (d_fb[fb_ptr] & (first_fb_mask | last_fb_mask)) | (blit_byte & (first_fb_mask_not & last_fb_mask_not));
+                d = d_fb[fb_ptr]; //  & (first_fb_mask | last_fb_mask));
+                blit_byte =  m.c0 ^ (d & m.c1) ^ (blit_byte & m.c2) ^ (d & blit_byte & m.c3);
+                d_fb[fb_ptr] = (d & (first_fb_mask | last_fb_mask)) | (blit_byte & (first_fb_mask_not & last_fb_mask_not));
 
-                // rotate right for adjust_right
-                blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-                blit_byte = blit_byte | (blit_byte_next & blit_mask);
-            } else {
-                sprite_byte = s_fb[s_ptr];
-                s_ptr++;
+                break;
+            default:
+                if (shift_right) {
+                    blit_byte = s_fb[s_ptr] >> adjust_right;
+                    s_ptr++;
+                    sprite_byte = s_fb[s_ptr];
+                    s_ptr++;
 
-                blit_byte = sprite_byte << adjust_left;
-                blit_byte_next = sprite_byte >> adjust_right;
-            }
+                    // rotate right for adjust_right
+                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                } else {
+                    sprite_byte = s_fb[s_ptr];
+                    s_ptr++;
 
-            d_fb[fb_ptr] = (d_fb[fb_ptr] & first_fb_mask) | (blit_byte & first_fb_mask_not);
-            fb_ptr++;
+                    blit_byte = sprite_byte << adjust_left;
+                    blit_byte_next = sprite_byte >> adjust_right;
+                }
 
-            remaining_bits -= FB_WORD_SIZE - fb_bit;
+                // d_fb[fb_ptr] = (d_fb[fb_ptr] & first_fb_mask) | (blit_byte & first_fb_mask_not);
+                d = d_fb[fb_ptr];
+                blit_byte = m.c0 ^ (d & m.c1) ^ (blit_byte & m.c2) ^ (d & blit_byte & m.c3);
+                d_fb[fb_ptr] = (d & first_fb_mask) | (blit_byte & first_fb_mask_not);
+                fb_ptr++;
 
-            while (remaining_bits >= FB_WORD_SIZE) {
-                blit_byte = blit_byte_next & blit_mask_not;
+                remaining_bits -= FB_WORD_SIZE - fb_bit;
 
-                sprite_byte = s_fb[s_ptr];
-                s_ptr++;
+                while (remaining_bits >= FB_WORD_SIZE) {
+                    blit_byte = blit_byte_next & blit_mask_not;
 
-                // rotate right for adjust_right
-                blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                    sprite_byte = s_fb[s_ptr];
+                    s_ptr++;
 
-                blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                    // rotate right for adjust_right
+                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
 
-                d_fb[fb_ptr++] = blit_byte;
+                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
 
-                remaining_bits -= FB_WORD_SIZE;
-            }
+                    // d_fb[fb_ptr++] = blit_byte;
+                    d_fb[fb_ptr] = m.c0 ^ (d_fb[fb_ptr] & m.c1) ^ (blit_byte & m.c2) ^ (d_fb[fb_ptr] & blit_byte & m.c3);
+                    fb_ptr++;
+                    remaining_bits -= FB_WORD_SIZE;
+                }
 
-            if (remaining_bits > 0) {
-                blit_byte = blit_byte_next & blit_mask_not;
+                if (remaining_bits > 0) {
+                    blit_byte = blit_byte_next & blit_mask_not;
 
-                // Add condition here!
-                sprite_byte = s_fb[s_ptr];
+                    // Add condition here!
+                    sprite_byte = s_fb[s_ptr];
 
-                // rotate right for adjust_right
-                blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-                blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                    // rotate right for adjust_right
+                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
 
-                d_fb[fb_ptr] = (d_fb[fb_ptr] & last_fb_mask) | (blit_byte & last_fb_mask_not);
-            }
+                    // d_fb[fb_ptr] = (d_fb[fb_ptr] & last_fb_mask) | (blit_byte & last_fb_mask_not);
+                    d = d_fb[fb_ptr];
+                    blit_byte = m.c0 ^ (d & m.c1) ^ (blit_byte & m.c2) ^ (d & blit_byte & m.c3);
+                    d_fb[fb_ptr] = (d & last_fb_mask) | (blit_byte & last_fb_mask_not);
+                }
         }
         fb_ptr = fb_start_ptr + d_words_per_line;
         s_ptr = s_start_ptr + s_words_per_line;
@@ -261,6 +311,15 @@ void fb_blit_colour(
     uint32_t fb_bp_ptr = fb_ptr;
     uint32_t s_bp_ptr = s_ptr;
 
+    int op_case;
+    if (fb_bit == 0 && s_bit == 0 && sw == FB_WORD_SIZE) {  // One word only
+        op_case = CASE_WHOLE_WORD;
+    } else if (fb_bit + sw < FB_WORD_SIZE) {
+        op_case = CASE_ONE_WORD;
+    } else {
+        op_case = CASE_ALL;
+    }
+
     for (uint16_t bp = 0; bp < fb_def->bit_planes; bp++) {
         uint32_t *fb = fb_def->bp[bp];
 
@@ -271,126 +330,129 @@ void fb_blit_colour(
             uint32_t fb_start_ptr = fb_ptr;
             uint32_t s_start_ptr = s_ptr;
 
-            if (fb_bit == 0 && s_bit == 0 && sw == FB_WORD_SIZE) {  // One word only
-                fb[fb_ptr] = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr])
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr]
-                        : 0x0);
-            } else if (fb_bit + sw < FB_WORD_SIZE) {  // sprite fits to one word in fb
-                if (shift_right) {
-                    blit_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr] >> adjust_right)
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr] >> adjust_right
-                        : 0x0);
-                    s_ptr++;
-                    sprite_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr])
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr]
-                        : 0x0);
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+            switch (op_case) {
+                case (CASE_WHOLE_WORD):
+                    fb[fb_ptr] = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr])
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr]
+                            : 0x0);
+                    break;
+                case (CASE_ONE_WORD):
+                    if (shift_right) {
+                        blit_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr] >> adjust_right)
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr] >> adjust_right
+                            : 0x0);
+                        s_ptr++;
+                        sprite_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr])
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr]
+                            : 0x0);
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
 
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
-                } else {
-                    blit_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr] << adjust_left)
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr] << adjust_left
-                        : 0x0);
-                }
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                    } else {
+                        blit_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr] << adjust_left)
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr] << adjust_left
+                            : 0x0);
+                    }
 
-                fb[fb_ptr] = (fb[fb_ptr] & (first_fb_mask | last_fb_mask)) | (blit_byte & (first_fb_mask_not & last_fb_mask_not));
-            } else {
-                if (shift_right) {
-                    blit_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr] >> adjust_right)
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr] >> adjust_right
-                        : 0x0);
-                    s_ptr++;
-                    sprite_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr])
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr]
-                        : 0x0);
-                    s_ptr++;
+                    fb[fb_ptr] = (fb[fb_ptr] & (first_fb_mask | last_fb_mask)) | (blit_byte & (first_fb_mask_not & last_fb_mask_not));
+                    break;
+                default:
+                    if (shift_right) {
+                        blit_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr] >> adjust_right)
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr] >> adjust_right
+                            : 0x0);
+                        s_ptr++;
+                        sprite_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr])
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr]
+                            : 0x0);
+                        s_ptr++;
 
-                    // rotate right for adjust_right
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
-                } else {
-                    sprite_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr])
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr]
-                        : 0x0);
-                    s_ptr++;
+                        // rotate right for adjust_right
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                    } else {
+                        sprite_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr])
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr]
+                            : 0x0);
+                        s_ptr++;
 
-                    blit_byte = sprite_byte << adjust_left;
-                    blit_byte_next = sprite_byte >> adjust_right;
-                }
+                        blit_byte = sprite_byte << adjust_left;
+                        blit_byte_next = sprite_byte >> adjust_right;
+                    }
 
-                fb[fb_ptr] = (fb[fb_ptr] & first_fb_mask) | (blit_byte & first_fb_mask_not);
-                fb_ptr++;
+                    fb[fb_ptr] = (fb[fb_ptr] & first_fb_mask) | (blit_byte & first_fb_mask_not);
+                    fb_ptr++;
 
-                remaining_bits -= FB_WORD_SIZE - fb_bit;
+                    remaining_bits -= FB_WORD_SIZE - fb_bit;
 
-                while (remaining_bits >= FB_WORD_SIZE) {
-                    blit_byte = blit_byte_next & blit_mask_not;
+                    while (remaining_bits >= FB_WORD_SIZE) {
+                        blit_byte = blit_byte_next & blit_mask_not;
 
-                    sprite_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr])
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr]
-                        : 0x0);
-                    s_ptr++;
+                        sprite_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr])
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr]
+                            : 0x0);
+                        s_ptr++;
 
-                    // rotate right for adjust_right
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                        // rotate right for adjust_right
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
 
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
 
-                    fb[fb_ptr++] = blit_byte;
+                        fb[fb_ptr++] = blit_byte;
 
-                    remaining_bits -= FB_WORD_SIZE;
-                }
+                        remaining_bits -= FB_WORD_SIZE;
+                    }
 
-                if (remaining_bits > 0) {
-                    blit_byte = blit_byte_next & blit_mask_not;
+                    if (remaining_bits > 0) {
+                        blit_byte = blit_byte_next & blit_mask_not;
 
-                    // Add condition here!
-                    sprite_byte = foreground_colour & COLOUR_BIT_MASK
-                    ? (background_colour & COLOUR_BIT_MASK
-                        ? 0xffffffff
-                        : sprite[s_ptr])
-                    : (background_colour & COLOUR_BIT_MASK
-                        ? ~sprite[s_ptr]
-                        : 0x0);
+                        // Add condition here!
+                        sprite_byte = foreground_colour & COLOUR_BIT_MASK
+                        ? (background_colour & COLOUR_BIT_MASK
+                            ? 0xffffffff
+                            : sprite[s_ptr])
+                        : (background_colour & COLOUR_BIT_MASK
+                            ? ~sprite[s_ptr]
+                            : 0x0);
 
-                    // rotate right for adjust_right
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                        // rotate right for adjust_right
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
 
-                    fb[fb_ptr] = (fb[fb_ptr] & last_fb_mask) | (blit_byte & last_fb_mask_not);
-                }
+                        fb[fb_ptr] = (fb[fb_ptr] & last_fb_mask) | (blit_byte & last_fb_mask_not);
+                    }
             }
             fb_ptr = fb_start_ptr + fb_def->words_per_line;
             s_ptr = s_start_ptr + s_words_per_line;
@@ -454,6 +516,15 @@ void fb_blit_transparent(
     uint32_t fb_bp_ptr = fb_ptr;
     uint32_t s_bp_ptr = s_ptr;
 
+    int op_case;
+    if (fb_bit == 0 && s_bit == 0 && sw == FB_WORD_SIZE) {  // One word only
+        op_case = CASE_WHOLE_WORD;
+    } else if (fb_bit + sw < FB_WORD_SIZE) {
+        op_case = CASE_ONE_WORD;
+    } else {
+        op_case = CASE_ALL;
+    }
+
     for (uint16_t bp = 0; bp < fb_def->bit_planes; bp++) {
         uint32_t *fb = fb_def->bp[bp];
 
@@ -464,89 +535,92 @@ void fb_blit_transparent(
             uint32_t fb_start_ptr = fb_ptr;
             uint32_t s_start_ptr = s_ptr;
 
-            if (fb_bit == 0 && s_bit == 0 && sw == FB_WORD_SIZE) {  // One word only
-                if (foreground_colour & COLOUR_BIT_MASK) {
-                    fb[fb_ptr] |= sprite[s_ptr];
-                } else {
-                    fb[fb_ptr] %= ~sprite[s_ptr];
-                }
-            } else if (fb_bit + sw < FB_WORD_SIZE) {  // sprite fits to one word in fb
-                if (shift_right) {
-                    blit_byte = sprite[s_ptr] >> adjust_right;
-                    s_ptr++;
-                    sprite_byte = sprite[s_ptr];
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
-                } else {
-                    blit_byte = sprite[s_ptr] << adjust_left;
-                }
-
-                if (foreground_colour & COLOUR_BIT_MASK) {
-                    fb[fb_ptr] |= (blit_byte & (first_fb_mask_not & last_fb_mask_not));
-                } else {
-                    fb[fb_ptr] &= ~(blit_byte & (first_fb_mask_not & last_fb_mask_not));
-                }
-            } else {
-                if (shift_right) {
-                    blit_byte = sprite[s_ptr] >> adjust_right;
-                    s_ptr++;
-                    sprite_byte = sprite[s_ptr];
-                    s_ptr++;
-
-                    // rotate right for adjust_right
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
-                } else {
-                    sprite_byte = sprite[s_ptr];
-                    s_ptr++;
-
-                    blit_byte = sprite_byte << adjust_left;
-                    blit_byte_next = sprite_byte >> adjust_right;
-                }
-
-                if (foreground_colour & COLOUR_BIT_MASK) {
-                    fb[fb_ptr++] |= (blit_byte & first_fb_mask_not);
-                } else {
-                    fb[fb_ptr++] &= ~(blit_byte & first_fb_mask_not);
-                }
-
-                remaining_bits -= FB_WORD_SIZE - fb_bit;
-
-                while (remaining_bits >= FB_WORD_SIZE) {
-                    blit_byte = blit_byte_next & blit_mask_not;
-
-                    sprite_byte = sprite[s_ptr++];
-
-                    // rotate right for adjust_right
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
-
+            switch (op_case) {
+                case (CASE_WHOLE_WORD):
                     if (foreground_colour & COLOUR_BIT_MASK) {
-                        fb[fb_ptr++] |= blit_byte;
+                        fb[fb_ptr] |= sprite[s_ptr];
                     } else {
-                        fb[fb_ptr++] &= ~blit_byte;
+                        fb[fb_ptr] &= ~sprite[s_ptr];
+                    }
+                    break;
+                case (CASE_ONE_WORD):
+                    if (shift_right) {
+                        blit_byte = sprite[s_ptr] >> adjust_right;
+                        s_ptr++;
+                        sprite_byte = sprite[s_ptr];
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                    } else {
+                        blit_byte = sprite[s_ptr] << adjust_left;
                     }
 
-                    remaining_bits -= FB_WORD_SIZE;
-                }
+                    if (foreground_colour & COLOUR_BIT_MASK) {
+                        fb[fb_ptr] |= (blit_byte & (first_fb_mask_not & last_fb_mask_not));
+                    } else {
+                        fb[fb_ptr] &= ~(blit_byte & (first_fb_mask_not & last_fb_mask_not));
+                    }
+                    break;
+                default:
+                    if (shift_right) {
+                        blit_byte = sprite[s_ptr] >> adjust_right;
+                        s_ptr++;
+                        sprite_byte = sprite[s_ptr];
+                        s_ptr++;
 
-                if (remaining_bits > 0) {
-                    blit_byte = blit_byte_next & blit_mask_not;
+                        // rotate right for adjust_right
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                    } else {
+                        sprite_byte = sprite[s_ptr];
+                        s_ptr++;
 
-                    // Add condition here!
-                    sprite_byte = sprite[s_ptr];
-
-                    // rotate right for adjust_right
-                    blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
-                    blit_byte = blit_byte | (blit_byte_next & blit_mask);
+                        blit_byte = sprite_byte << adjust_left;
+                        blit_byte_next = sprite_byte >> adjust_right;
+                    }
 
                     if (foreground_colour & COLOUR_BIT_MASK) {
-                        fb[fb_ptr] |= (blit_byte & last_fb_mask_not);
+                        fb[fb_ptr++] |= (blit_byte & first_fb_mask_not);
                     } else {
-                        fb[fb_ptr] &= ~(blit_byte & last_fb_mask_not);
+                        fb[fb_ptr++] &= ~(blit_byte & first_fb_mask_not);
                     }
-                }
+
+                    remaining_bits -= FB_WORD_SIZE - fb_bit;
+
+                    while (remaining_bits >= FB_WORD_SIZE) {
+                        blit_byte = blit_byte_next & blit_mask_not;
+
+                        sprite_byte = sprite[s_ptr++];
+
+                        // rotate right for adjust_right
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
+
+                        if (foreground_colour & COLOUR_BIT_MASK) {
+                            fb[fb_ptr++] |= blit_byte;
+                        } else {
+                            fb[fb_ptr++] &= ~blit_byte;
+                        }
+
+                        remaining_bits -= FB_WORD_SIZE;
+                    }
+
+                    if (remaining_bits > 0) {
+                        blit_byte = blit_byte_next & blit_mask_not;
+
+                        // Add condition here!
+                        sprite_byte = sprite[s_ptr];
+
+                        // rotate right for adjust_right
+                        blit_byte_next = sprite_byte >> adjust_right | sprite_byte << adjust_left;
+                        blit_byte = blit_byte | (blit_byte_next & blit_mask);
+
+                        if (foreground_colour & COLOUR_BIT_MASK) {
+                            fb[fb_ptr] |= (blit_byte & last_fb_mask_not);
+                        } else {
+                            fb[fb_ptr] &= ~(blit_byte & last_fb_mask_not);
+                        }
+                    }
             }
             fb_ptr = fb_start_ptr + fb_def->words_per_line;
             s_ptr = s_start_ptr + s_words_per_line;

@@ -54,6 +54,14 @@ void fb_setup_screen(FrameBufferDef *fb_def, screen_definition screen, uint16_t 
 
 void fb_clear(FrameBufferDef *fb_def, uint16_t colour);
 
+#define BLIT_OP_NORMAL 0
+#define BLIT_OP_OR 1
+#define BLIT_OP_AND 2
+#define BLIT_OP_EOR 3
+#define BLIT_OP_NOT_OR 4
+#define BLIT_OP_NOT_AND 5
+#define BLIT_OP_NOT_EOR 6
+
 void fb_blit(
     uint16_t dx, uint16_t dy,
     uint16_t d_words_per_line,
@@ -61,7 +69,8 @@ void fb_blit(
     uint16_t sx, uint16_t sy,
     uint16_t sw, uint16_t sh,
     uint16_t s_words_per_line,
-    const uint32_t *s_fb);
+    const uint32_t *s_fb,
+    uint16_t operation);
 
 void fb_blit_colour(
     FrameBufferDef *fb_def,
