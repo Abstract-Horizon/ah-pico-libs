@@ -21,21 +21,6 @@
  * Image attributes
 **/
 
-typedef struct {
-    uint32_t d1;
-    uint32_t d2;
-    uint32_t d3;
-    uint32_t d4;
-    uint32_t d5;
-    uint32_t d6;
-    uint32_t d7;
-    uint32_t d8;
-    uint32_t d9;
-    uint32_t d10;
-    uint32_t d11;
-    uint32_t d12;
-} FBDebug;
-
  typedef struct {
     uint32_t *bp[6];
     uint16_t words_per_line;
@@ -43,8 +28,6 @@ typedef struct {
     uint16_t current_colour;
     uint16_t bit_planes;
     uint32_t plane_size_bytes;
-    FBDebug da;
-    FBDebug db;
 } FrameBufferDef;
 
 extern FrameBufferDef FB;
